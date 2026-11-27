@@ -404,6 +404,12 @@ function initSettingsForm(settings) {
       }
     }
 
+    // Show/hide rewards list toggle based on system (as on page load)
+    const showRewardsOnMirrorContainer = document.getElementById('settingsShowRewardsOnMirrorContainer');
+    if (showRewardsOnMirrorContainer) {
+      showRewardsOnMirrorContainer.style.display = system === 'coins' ? '' : 'none';
+    }
+
     // Show/hide level badge toggle based on system
     const showLevelContainer = document.getElementById('settingsShowLevelOnMirrorContainer');
     if (showLevelContainer) {
