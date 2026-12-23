@@ -308,7 +308,7 @@ Module.register("MMM-Chores", {
         chartType = "pie";
         const labels = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
         const arr = [0,0,0,0,0,0,0];
-        filteredTasks(t => true).forEach(t => {
+        filteredTasks(() => true).forEach(t => {
           const idx = (new Date(t.date).getDay() + 6) % 7;
           arr[idx]++;
         });
@@ -584,13 +584,13 @@ Module.register("MMM-Chores", {
       const volume = Number.isFinite(cfg.volume) ? cfg.volume : 0.7;
       const utterance = new SpeechSynthesisUtterance(text);
       const config = this.config.voiceAssistant;
-      
+
       if (config.ttsVoice && config.ttsVoice !== 'default') {
         const voices = window.speechSynthesis.getVoices();
         const voice = voices.find(v => v.name === config.ttsVoice);
         if (voice) utterance.voice = voice;
       }
-      
+
       utterance.rate = config.ttsRate || 1.0;
       utterance.pitch = config.ttsPitch || 1.0;
       utterance.lang = this.resolveVoiceLocale(config.language);
@@ -607,7 +607,7 @@ Module.register("MMM-Chores", {
       utterance.onend = () => {
         // No auto-restart of listening. User must press mic button.
       };
-      
+
       // Small delay to allow mic to fully close and audio context to settle
       setTimeout(() => {
         window.speechSynthesis.speak(utterance);
@@ -645,6 +645,7 @@ Module.register("MMM-Chores", {
       assignedEl.style.marginLeft = "6px";
       let html = ` — ${p ? p.name : ""}`;
 
+      // Show coins if the coin system is active and the mirror toggle allows it; otherwise show level info
       if (this.config.usePointSystem) {
         if (this.config.showCoinsOnMirror !== false){
           if (this.config.groupPerUserOnMirror == false && p) {
@@ -746,8 +747,8 @@ Module.register("MMM-Chores", {
    * server-side and ensures a future instance exists before deleting, so the
    * series is never terminated unintentionally.
    *
-   * MUST NOT call the REST API directly — uses socket notification per the
-   * MMM-Chores architecture constraint (CLAUDE.md).
+   * MUST NOT call the REST API directly — uses socket notification,
+   * because the mirror has no access token when login is enabled.
    *
    * @param {Object} task - Task object to delete (must have .id)
    * @returns {void}
@@ -758,10 +759,10 @@ Module.register("MMM-Chores", {
 
   renderGrouped(visible) {
     const container = document.createElement("div");
-    
+
     // Group tasks by assignedTo
     const grouped = new Map();
-    
+
     // Initialize all people first (so even those with no tasks appear)
     this.people.forEach(person => {
       grouped.set(person.id, {
@@ -813,6 +814,7 @@ Module.register("MMM-Chores", {
           coinSpan.textContent = ` 🪙${currentCoins}`;
           header.appendChild(coinSpan);
         }
+
         container.appendChild(header);
 
         // User's task list
@@ -838,7 +840,7 @@ Module.register("MMM-Chores", {
 
   renderFlat(visible) {
     const container = document.createElement("div");
-    
+
     const ul = document.createElement("ul");
     ul.className = "normal";
 
@@ -857,7 +859,7 @@ Module.register("MMM-Chores", {
     if (this.config.voiceAssistant && this.config.voiceAssistant.enabled) {
       const voiceControls = document.createElement("div");
       voiceControls.className = "voice-controls";
-      
+
       const micButton = document.createElement("button");
       micButton.className = `voice-mic-button ${this.isListening ? "listening" : ""}`;
       micButton.innerHTML = this.isListening ? "🎙️ Listening..." : "🎤 Voice";

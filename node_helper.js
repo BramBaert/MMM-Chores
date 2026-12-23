@@ -1,11 +1,16 @@
 const Log        = require("logger");
 const NodeHelper = require("node_helper");
 const express    = require("express");
-const bodyParser = require("body-parser");
 const path       = require("path");
 const fs         = require("fs");
 const https      = require("https");
 const { exec }   = require("child_process");
+const {
+  getFollowUpDate,
+  getNextDate,
+  getSeriesId,
+  hasRecurringInstance
+} = require("./lib/recurring");
 
 let LANGUAGES = {};
 try {
@@ -16,18 +21,11 @@ try {
   LANGUAGES = {};
 }
 
-// Use built-in fetch if available (Node 18+) otherwise fall back to node-fetch
-let fetchFn = global.fetch;
-if (!fetchFn) {
-  fetchFn = (...args) =>
-    import("node-fetch").then(({ default: fetch }) => fetch(...args));
-}
-
 let openaiLoaded = true;
 let OpenAI;
 try {
   OpenAI = require("openai").OpenAI;
-} catch (err) {
+} catch {
   openaiLoaded = false;
 }
 
@@ -79,7 +77,7 @@ let coinStore = {
   redemptions: [],
   peopleCoins: {}
 };
-let sessions = {};
+const sessions = {};
 const SESSION_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
 let legacyCoinState = null;
 
@@ -122,12 +120,12 @@ let lastGeneratedTaskId = 0;
 // ═══════════════════════════════════════════════════════════════════════════════════
 // RECURRING TASK INSTANCE LOCKING
 // ═══════════════════════════════════════════════════════════════════════════════════
-// 
+//
 // PROBLEM: Multiple code paths can call ensureRecurringInstancesUpToToday() concurrently:
 //   - broadcastTasks() from 16+ locations
 //   - GET /api/tasks endpoint (admin portal)
 //   - PUT /api/tasks/:id endpoint (task completion)
-// 
+//
 // Without synchronization, a race condition can occur:
 //   1. Path A calls ensureRecurringInstancesUpToToday(), builds dateSet
 //   2. Path B calls ensureRecurringInstancesUpToToday() before Path A completes
@@ -145,31 +143,31 @@ let recurringTaskLock = Promise.resolve();
 
 /**
  * withRecurringTaskLock(fn)
- * 
+ *
  * Wrapper function that serializes access to recurring task operations.
  * Ensures that only one caller can execute ensureRecurringInstancesUpToToday() at a time.
- * 
+ *
  * This uses a promise-based queue lock pattern:
  *   - Each caller awaits the current lock promise
  *   - Then creates a new lock promise that subsequent callers will await
  *   - Prevents race conditions where multiple paths try to create the same recurring instance
- * 
+ *
  * @param {Function} fn - Async function to execute within the lock
  * @returns {Promise} - Result of fn() after lock is acquired
- * 
+ *
  * Usage:
  *   const result = await withRecurringTaskLock(() => ensureRecurringInstancesUpToToday());
  */
 async function withRecurringTaskLock(fn) {
   // Wait for any previous lock holder to finish
   await recurringTaskLock;
-  
+
   // Create a new lock promise that others will wait for
   let releaseLock;
   recurringTaskLock = new Promise(resolve => {
     releaseLock = resolve;
   });
-  
+
   try {
     // Execute the function while holding the lock
     return fn();
@@ -287,11 +285,6 @@ function normalizeBooleanInput(value) {
     if (normalized === "false" || normalized === "0") return false;
   }
   return Boolean(value);
-}
-
-function getSeriesId(task) {
-  if (!task) return null;
-  return task.seriesId || task.id;
 }
 
 function getNextSeriesAnchorValue() {
@@ -508,7 +501,7 @@ function sendPushover(self, settings, message) {
     user: config.pushoverUser,
     message
   });
-  fetchFn("https://api.pushover.net/1/messages.json", {
+  fetch("https://api.pushover.net/1/messages.json", {
     method: "POST",
     body: params
   }).catch(err => Log.error("MMM-Chores: Failed to send Pushover notification", err));
@@ -649,7 +642,9 @@ function sanitizeGeneralSettingsForSave() {
 function buildGeneralDataSnapshot() {
   return {
     tasks,
-    people: people.map(({ points, ...rest }) => ({ ...rest })),
+    people: people.map(person => Object.fromEntries(
+      Object.entries(person).filter(([key]) => key !== "points")
+    )),
     analyticsBoards,
     settings: sanitizeGeneralSettingsForSave()
   };
@@ -786,32 +781,32 @@ function applyTaskOrder() {
 
 /**
  * broadcastTasks(helper)
- * 
+ *
  * Master orchestrator that ensures all recurring instances are up-to-date, then broadcasts
  * the complete task list to all connected clients via socket notifications.
- * 
+ *
  * This function is called from many locations (16+ entry points), and can be invoked
  * concurrently by different code paths. To prevent recurring task duplication race conditions,
  * it calls ensureRecurringInstancesUpToToday() WITHIN THE LOCK.
- * 
+ *
  * Flow:
  *   1. (LOCKED) Call ensureRecurringInstancesUpToToday() to create missing instances
  *   2. Sort tasks by deletion status and order
  *   3. Update people levels based on current task completion
  *   4. Send socket notifications with updated data to all connected clients
  *   5. Persist changes to disk via saveData()
- * 
+ *
  * @param {Object} helper - NodeHelper instance (provides sendSocketNotification)
  * @returns {Boolean} - True if data was saved successfully, false otherwise
- * 
+ *
  * NOTE: This function is now async to support the lock.
  * Callers should use await when calling this function, or fire-and-forget if they
  * don't need the return value.
- * 
+ *
  * Example:
  *   // Broadcast immediately (don't wait):
  *   broadcastTasks(this);
- *   
+ *
  *   // Wait for broadcast to complete with lock held:
  *   await broadcastTasks(this);
  */
@@ -866,122 +861,37 @@ function normalizeRecurringStartDate(dateStr, recurring) {
 }
 
 /**
- * getNextDate(dateStr, recurring)
- * 
- * Calculates the next occurrence date for a recurring task based on the recurrence pattern.
- * This is a pure calculation function with no side effects.
- * 
- * @param {String} dateStr - Current task date (format: YYYY-MM-DD or parseable by Date constructor)
- * @param {String} recurring - Recurrence pattern: "daily", "weekly", "weekdays", "weekends", 
- *                             "monthly", "yearly", "every_X_days_Y", "every_X_weeks_Y", 
- *                             "first_monday_month", or "none"
- * 
- * @returns {String|null} - Next occurrence date in YYYY-MM-DD format, or null if pattern
- *                          is invalid or unrecognized
- */
-function getNextDate(dateStr, recurring) {
-  const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return null;
-
-  const addDays = days => d.setDate(d.getDate() + days);
-  const isWeekend = day => day === 0 || day === 6;
-
-  if (recurring === "daily") {
-    addDays(1);
-  } else if (recurring === "weekly") {
-    addDays(7);
-  } else if (recurring === "weekdays") {
-    // Advance to next weekday
-    do {
-      addDays(1);
-    } while (isWeekend(d.getDay()));
-  } else if (recurring === "weekends") {
-    // Advance to next weekend day
-    do {
-      addDays(1);
-    } while (!isWeekend(d.getDay()));
-  } else if (recurring === "monthly") {
-    d.setMonth(d.getMonth() + 1);
-  } else if (recurring === "yearly") {
-    d.setFullYear(d.getFullYear() + 1);
-  } else if (recurring && recurring.startsWith("every_")) {
-    // Custom recurring patterns: every_X_days, every_X_weeks, first_monday_month
-    const parts = recurring.split("_");
-    if (parts[1] === "X" && parts[2] === "days") {
-      const days = parseInt(parts[3]) || 2;
-      addDays(days);
-    } else if (parts[1] === "X" && parts[2] === "weeks") {
-      const weeks = parseInt(parts[3]) || 2;
-      addDays(weeks * 7);
-    } else if (recurring === "first_monday_month") {
-      // First Monday of next month
-      d.setMonth(d.getMonth() + 1);
-      d.setDate(1);
-      // Find first Monday
-      while (d.getDay() !== 1) {
-        addDays(1);
-      }
-    } else {
-      return null;
-    }
-  } else {
-    return null;
-  }
-  return d.toISOString().slice(0, 10);
-}
-
-/**
  * createRecurringInstanceFromTask(templateTask, date)
- * 
+ *
  * Factory function that creates a new recurring task instance from a template task.
- * This function is CRITICAL to recurring task integrity and has guards against duplication:
- *   1. Checks if instance already exists (same name, assignedTo, date)
- *   2. Mutates the global `tasks` array by pushing the new task
- * 
- * MUST ONLY be called from within withRecurringTaskLock() to prevent race conditions.
- * Callers:
- *   - ensureRecurringInstancesUpToToday() - called within lock ✓
- *   - PUT /api/tasks/:id handler - MUST wrap call in withRecurringTaskLock() ✓ (line ~2089)
- * 
- * Duplicate Prevention:
- *   - Checks if (name, assignedTo, date) tuple already exists before creating
- *   - This prevents duplicates from both concurrent calls and multiple code paths
- *   - Example: User marks yesterday's daily task done → PUT tries to create today's instance
- *     But ensureRecurringInstancesUpToToday also calculates today → duplicate prevented here
- * 
+ * This function has a critical side effect: it mutates the global `tasks` array by pushing
+ * the new task. Therefore, it MUST ONLY be called from within withRecurringTaskLock().
+ *
  * @param {Object} templateTask - The recurring task template to use as a blueprint
  *                               Must have: name, assignedTo, recurring, points, autoPointsRule
  * @param {String} date - The target date for this instance (format: YYYY-MM-DD)
- * 
- * @returns {Object|null} - The newly created task object, or null if:
- *                          - Inputs are invalid
- *                          - Instance already exists for this date
- * 
+ *
+ * @returns {Object|null} - The newly created task object, or null if inputs are invalid
+ *                          or this series already has an instance for the target date
+ *
  * Side Effects (GUARDED BY LOCK):
  *   - Calls ensureTaskSeriesMetadata(templateTask) - may add metadata to template
- *   - Calls tasks.push(newTask) - mutates global tasks array ONLY if no duplicate
+ *   - Calls tasks.push(newTask) - mutates global tasks array
  *   - Calls autoAssignTaskPoints(newTask) - may modify newTask.points
- * 
+ *
  * Example:
  *   const instance = createRecurringInstanceFromTask(weeklyCleanTask, '2026-06-12');
- *   // instance is now also in the global tasks array (or null if duplicate)
+ *   // instance is now also in the global tasks array, unless that series date exists
  */
 function createRecurringInstanceFromTask(templateTask, date) {
   if (!templateTask || !date) return null;
-  
-  // Duplicate prevention: check if a task with same name, assignedTo, and date already exists
-  const duplicateExists = tasks.some(t => 
-    t.name === templateTask.name &&
-    t.assignedTo === (templateTask.assignedTo || null) &&
-    t.date === date &&
-    !t.deleted
-  );
-  
-  if (duplicateExists) {
-    Log.log(`createRecurringInstanceFromTask: Skipping duplicate - "${templateTask.name}" for ${templateTask.assignedTo || 'unassigned'} on ${date}`);
+
+  const seriesId = getSeriesId(templateTask);
+  if (hasRecurringInstance(tasks, templateTask, date)) {
+    Log.log(`createRecurringInstanceFromTask: Skipping duplicate series ${seriesId} on ${date}`);
     return null;
   }
-  
+
   ensureTaskSeriesMetadata(templateTask);
 
   const newTask = {
@@ -1012,54 +922,46 @@ function createRecurringInstanceFromTask(templateTask, date) {
 
 /**
  * ensureRecurringInstancesUpToToday()
- * 
+ *
  * MUST BE CALLED WITHIN withRecurringTaskLock() to prevent race conditions.
- * 
+ *
  * This function creates missing recurring task instances for all dates up to and including today.
  * It ensures that every recurring series has instances generated for all past dates that should
  * have been generated by now, maintaining a continuous schedule.
- * 
+ *
  * Algorithm:
  *   1. Build a map of recurring series, grouping all tasks by seriesId
  *   2. For each series, find the most recent task
- *   3. If that task's date is before today, calculate the next date beyond today
+ *   3. If that task's date is before today, calculate the next date(s) that should exist
  *   4. Check if those dates already exist (prevent duplicates)
  *   5. Create missing instances
- * 
- * THE DUPLICATE / RECREATION PREVENTION LOGIC:
- *   seriesTasks includes both deleted and non-deleted tasks. This means dateSet covers
- *   all dates that have ever existed in the series. Two guards rely on this:
  *
- *   1. if (lastTask.date >= today) return;
- *      If the series has any task on or after today — deleted or not — it is already
- *      "ensured": either today's instance exists, or the user explicitly deleted it.
- *      Either way, we must not create a new one.
+ * DELETED TASKS:
+ *   Deleted tasks are part of the series here. If the latest occurrence is on or after
+ *   today, deleted or not, nothing is created. If every task on the latest date is
+ *   deleted, the series has ended.
  *
- *   2. if (dateSet.has(candidateDate)) return;
- *      Theoretically unreachable after guard 1, but kept as a safety net given the
- *      history of bugs in this area. Prevents recreation if the early-exit is ever
- *      bypassed.
+ * THE DUPLICATE PREVENTION LOGIC:
+ *   The dateSet check at line 994 is what prevents duplicates:
+ *     const dateSet = new Set(seriesTasks.map(t => t.date));
+ *     if (dateSet.has(candidateDate)) return;  // Skip if date already exists
  *
- *   Without both of these checks covering deleted tasks, deleting a recurring instance
- *   would cause it to be immediately recreated on the next broadcastTasks() call.
+ *   This check relies on the tasks array being in a consistent state during execution.
+ *   WITHOUT the lock, multiple concurrent callers can build stale dateSet values, both
+ *   calculating the same candidateDate and both creating instances.
  *
- *   The lock prevents a separate class of duplicate: concurrent callers building stale
- *   dateSet values and both creating the same instance.
- * 
  * @returns {Number} - Count of new recurring task instances created
- * 
+ *
  * Example:
  *   // WRONG - can race:
  *   const created = ensureRecurringInstancesUpToToday();
- *   
+ *
  *   // RIGHT - serialized via lock:
  *   const created = await withRecurringTaskLock(() => ensureRecurringInstancesUpToToday());
  */
 function ensureRecurringInstancesUpToToday() {
   const today = getLocalISO(new Date()).slice(0, 10);
   const seriesMap = new Map();
-
-  Log.log(`ensureRecurringInstancesUpToToday: scanning ${tasks.length} tasks for recurring series`);
 
   tasks.forEach(task => {
     if (!task || task.deleted) return;
@@ -1086,14 +988,17 @@ function ensureRecurringInstancesUpToToday() {
   let createdCount = 0;
 
   seriesMap.forEach(entry => {
-    Log.log(`ensureRecurringInstancesUpToToday: processing series ${entry.tasks[0]?.seriesId}:${entry.tasks[0]?.name}`);
     const seriesTasks = entry.tasks
       .filter(task => task && task.date)
       .sort((a, b) => getSortableDateKey(a.date).localeCompare(getSortableDateKey(b.date)));
     if (!seriesTasks.length) return;
 
     const dateSet = new Set(seriesTasks.map(t => t.date));
-    const lastTask = seriesTasks[seriesTasks.length - 1];
+    // The latest date can have both a deleted and a live task. The live one counts, so
+    // deleting a duplicate doesn't end the series.
+    const lastDate = seriesTasks[seriesTasks.length - 1].date;
+    const lastDateTasks = seriesTasks.filter(task => task.date === lastDate);
+    const lastTask = lastDateTasks.find(task => !task.deleted) || lastDateTasks[0];
     if (!lastTask || !lastTask.date) return;
     // If there is up to today (deleted or not), we consider that the recurrence is ensured
     if (lastTask.date >= today) return;
@@ -1104,19 +1009,16 @@ function ensureRecurringInstancesUpToToday() {
     let safety = 0;
     while (candidateDate < today && safety < 730) {
       const nextDate = getNextDate(candidateDate, entry.recurrence);
-      if (!nextDate) break;
+      if (!nextDate || nextDate === candidateDate) break;
       candidateDate = nextDate;
       safety += 1;
     }
-    Log.log(`ensureRecurringInstancesUpToToday: next candidate${candidateDate}`);
 
     if (candidateDate <= lastTask.date) return;
     if (dateSet.has(candidateDate)) return;
 
-    // Not calling through withRecurringTaskLock since this function should already be called with a lock
     const newTask = createRecurringInstanceFromTask(lastTask, candidateDate);
     if (newTask) {
-      Log.log(`ensureRecurringInstancesUpToToday: created new recurring instance ${newTask.id} for series ${newTask.seriesId} on ${newTask.date}`);
       createdCount += 1;
     }
   });
@@ -1270,10 +1172,10 @@ function calculatePersonPoints(personId) {
 function awardPointsForTask(task) {
   if (!task.done || !task.assignedTo) return;
   if (task.awardedPoints !== undefined) return;
-  
+
   const person = people.find(p => p.id === task.assignedTo);
   if (!person) return;
-  
+
   if (task.points === undefined) {
     autoAssignTaskPoints(task);
   }
@@ -1281,21 +1183,21 @@ function awardPointsForTask(task) {
   const points = Number(task.points) || 1;
   person.points = (person.points || 0) + points;
   task.awardedPoints = points;
-  
+
   Log.log(`MMM-Chores: Awarded ${points} coins to ${person.name} for completing "${task.name}"`);
 }
 
 function revokePointsForTask(task) {
   if (!task.assignedTo) return;
-  
+
   const person = people.find(p => p.id === task.assignedTo);
   if (!person) return;
-  
+
   const points = Number(task.awardedPoints ?? task.points ?? 1) || 0;
   if (!points) return;
   person.points = Math.max(0, (person.points || 0) - points);
   delete task.awardedPoints;
-  
+
   Log.log(`MMM-Chores: Removed ${points} coins from ${person.name} after undoing "${task.name}"`);
 }
 
@@ -1316,10 +1218,10 @@ function sendRedemptionEmail(person, reward, redemption) {
   // Email functionality would need to be implemented based on available email service
   // For now, just log the email that would be sent
   Log.log(`MMM-Chores: Would send redemption email to ${person.name} for reward "${reward.name}"`);
-  
+
   // TODO: Implement actual email sending based on configured email service
   // This could use nodemailer, sendgrid, or other email services
-  
+
   redemption.emailSent = true;
 }
 
@@ -1415,8 +1317,8 @@ module.exports = NodeHelper.create({
   },
 
   async handleVoiceCommand(payload) {
-    const { transcript, people: currentPeople, tasks: currentTasks } = payload;
-    
+    const { transcript } = payload;
+
     if (!this.config || !this.config.openaiApiKey) {
       Log.warn("MMM-Chores: Voice commands require OpenAI API key");
       return;
@@ -1429,7 +1331,7 @@ module.exports = NodeHelper.create({
 
     try {
       const client = new OpenAI({ apiKey: this.config.openaiApiKey });
-      
+
       // Build context about current state
       const context = {
         people: people.map(p => ({
@@ -1459,7 +1361,7 @@ Available actions:
 - redeem_reward: Redeem a reward (needs reward name)
 - check_reward: Check reward details (needs reward name)
 - halp user caulculare remaining coins to get reward (needs reward name)
-- do not return full dates only day for upcomming tasks 
+- do not return full dates only day for upcomming tasks
 
 
 Current people: ${context.people.map(p => p.name).join(", ")}
@@ -1477,10 +1379,10 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       });
 
       const result = JSON.parse(completion.choices[0].message.content);
-      
+
       // Execute the action
       const actionResult = await this.executeVoiceAction(result, context);
-      
+
       // Send response back to frontend
       this.sendSocketNotification("VOICE_RESPONSE", {
         text: actionResult.response || result.response,
@@ -1498,7 +1400,6 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
 
   async executeVoiceAction(intent, context) {
     const { action, params, response } = intent;
-    let actionPayload = null;
 
     switch (action) {
       case "list_tasks": {
@@ -1526,7 +1427,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
         }).join(", ");
 
         return {
-          response: filtered.length > 0 
+          response: filtered.length > 0
             ? `You have ${filtered.length} task${filtered.length > 1 ? "s" : ""}: ${taskList}`
             : "No tasks found.",
           action: null
@@ -1536,14 +1437,14 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       case "mark_done":
       case "mark_undone": {
         const taskName = params.task_name?.toLowerCase();
-        const task = context.tasks.find(t => 
+        const task = context.tasks.find(t =>
           t.name.toLowerCase().includes(taskName) || t.id === params.task_id
         );
 
         if (task) {
           const isDone = action === "mark_done";
           this.handleUserToggle({ id: task.id, done: isDone });
-          
+
           return {
             response: `Marked "${task.name}" as ${isDone ? "complete" : "incomplete"}.`,
             action: { type: "TOGGLE_TASK", taskId: task.id, done: isDone }
@@ -1554,15 +1455,15 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
 
       case "check_stats": {
         const personName = params.person_name;
-        const person = context.people.find(p => 
+        const person = context.people.find(p =>
           p.name.toLowerCase() === personName?.toLowerCase()
         );
 
         if (person) {
-          const completedCount = context.tasks.filter(t => 
+          const completedCount = context.tasks.filter(t =>
             t.assignedTo === person.id && t.done
           ).length;
-          
+
           return {
             response: `${person.name} has ${person.points} coins and has completed ${completedCount} tasks.`,
             action: null
@@ -1618,14 +1519,14 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
               // ── ROLE ────────────────────────────────────────────────────────────
               "You are an assistant that, given historical household-task data, " +
               "creates a schedule for the **next 7 days**.\n\n" +
-        
+
               // ── OUTPUT FORMAT ───────────────────────────────────────────────────
               "Return **only** a raw JSON array (no surrounding text). Each item " +
               "must include:\n" +
               "  • name         – string\n" +
               "  • date         – string in YYYY-MM-DD format\n" +
               "  • assignedTo   – person-ID (omit or null if unassigned)\n\n" +
-        
+
               // ── SCHEDULING RULES ────────────────────────────────────────────────
               "1. Skip tasks marked as *done* unless they are recurring.\n" +
               "2. Don’t duplicate an unfinished or very recently completed task on " +
@@ -1640,16 +1541,16 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
               "7. Do not invent new people or tasks that aren’t present in the " +
               "   input data.\n" +
               "8. Do not add unnecessary data.\n\n" +
-        
+
               // ── EXAMPLES TO DISTINGUISH SMALL VS BIG TASKS ──────────────────────
               "Examples of **small chores** include:\n" +
               "Wash dishes, Water plants, Take out trash, Sweep floor, Dust shelves, " +
               "Wipe counters, Fold laundry, Clean mirrors, Make bed, Replace hand towels. create the tasks in the same language as the data \n\n" +
-        
+
               "Examples of **big chores** include:\n" +
               "Vacuum entire house, Mow lawn, Deep clean bathroom, Organize garage, " +
               "Paint room, Shampoo carpets, Clean gutters, Declutter closets, Wash windows (outside), Repair door hinges. but remember create the tasks in the same language as the data\n" +
-        
+
               // ── REASONABLENESS GUIDELINES ───────────────────────────────────────
               "9. Be reasonable with scheduling: avoid assigning overly exhausting tasks " +
               "   like cleaning the entire house or doing all big chores in one day. " +
@@ -1745,10 +1646,10 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
 
   /**
    * handleUserToggle({ id, done })
-   * 
+   *
    * Socket notification handler that processes when a user toggles a task's completion
    * status on the mirror display (e.g., checking/unchecking a task checkbox).
-   * 
+   *
    * Flow:
    *   1. Frontend (MMM-Chores.js toggleDone) sends USER_TOGGLE_CHORE notification
    *   2. This handler receives it and makes a PUT /api/tasks/:id request to mark done/undone
@@ -1756,13 +1657,13 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
    *      (line ~2010: if nextDate && nextDate > today)
    *   4. Then broadcastTasks() runs with lock, ensuring today's instances via ensureRecurringInstancesUpToToday()
    *   5. Finally, this handler fetches updated tasks and broadcasts to mirror
-   * 
+   *
    * Key behaviors:
    *   - When marking done: sets finished timestamp
    *   - When marking undone: clears finished timestamp
    *   - Returns all tasks (deleted and undeleted) except deleted+unfinished
    *   - Broadcasts updated task list to all mirror clients
-   * 
+   *
    * @param {Object} payload - { id: taskId, done: boolean }
    */
   async handleUserToggle({ id, done }) {
@@ -1787,7 +1688,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       if (this.config.login && this.internalToken) {
         headers["x-auth-token"] = this.internalToken;
       }
-      await fetchFn(`http://localhost:${port}/api/tasks/${id}`, {
+      await fetch(`http://localhost:${port}/api/tasks/${id}`, {
         method: "PUT",
         headers,
         body: JSON.stringify(body)
@@ -1797,7 +1698,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       if (this.config.login && this.internalToken) {
         getHeaders["x-auth-token"] = this.internalToken;
       }
-      const res = await fetchFn(`http://localhost:${port}/api/tasks`, { headers: getHeaders });
+      const res = await fetch(`http://localhost:${port}/api/tasks`, { headers: getHeaders });
       const latest = await res.json();
 
       // Keep historical data for analytics by excluding only deleted and
@@ -1824,9 +1725,9 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
    *
    * Flow:
    *   1. Look up task server-side (payload only carries id)
-   *   2. If recurring and seriesId is set, compute next date with getNextDate()
-   *      and call createRecurringInstanceFromTask() inside withRecurringTaskLock()
-   *      (idempotent if the instance already exists)
+   *   2. If recurring and seriesId is set, create the next occurrence inside
+   *      withRecurringTaskLock(), unless the series already has a later one
+   *      (see getFollowUpDate)
    *   3. Call DELETE /api/tasks/:id — sets task.deleted = true and calls
    *      broadcastTasks() internally, which pushes CHORES_DATA to all clients
    *
@@ -1850,15 +1751,14 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
         return;
       }
 
-      // Recurring safety: ensure the next instance exists before deleting this one
-      // so that ensureRecurringInstancesUpToToday() does not halt the series.
+      // Recurring safety: make sure the series continues before deleting this one. Nothing
+      // is created when the series already has a later occurrence, so deleted overdue tasks
+      // don't come back.
       if (task.recurring && task.recurring !== "none" && task.seriesId) {
-        const nextDate = getNextDate(task.date, task.recurring);
-        if (nextDate) {
-          await withRecurringTaskLock(() => {
-            createRecurringInstanceFromTask(task, nextDate);
-          });
-        }
+        await withRecurringTaskLock(() => {
+          const nextDate = getFollowUpDate(tasks, task, getLocalISO(new Date()).slice(0, 10));
+          createRecurringInstanceFromTask(task, nextDate);
+        });
       }
 
       const port = this.config.adminPort;
@@ -1866,7 +1766,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       if (this.config.login && this.internalToken) {
         headers["x-auth-token"] = this.internalToken;
       }
-      await fetchFn(`http://localhost:${port}/api/tasks/${id}`, {
+      await fetch(`http://localhost:${port}/api/tasks/${id}`, {
         method: "DELETE",
         headers
       });
@@ -1883,13 +1783,14 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       // For recurring tasks detach only this instance from the series so the
       // remaining future instances stay unassigned.
       if (isRecurring) {
-        // Let's ensure the next unassigned recurring instance is created.
-        // Any date further than the task date is fine, to ensure recurrence.
-        // If it turns out to already exist createRecurringInstanceFromTask will handle it
+        // Make sure the unassigned series continues. Nothing is created when it already has
+        // a later occurrence, so claiming an overdue task doesn't add another overdue one.
         const task = tasks.find(t => t.id === id);
-        const nextDate = getNextDate(task.date, task.recurring);
-        await withRecurringTaskLock(() => {createRecurringInstanceFromTask(task, nextDate);});
-        
+        await withRecurringTaskLock(() => {
+          const nextDate = getFollowUpDate(tasks, task, getLocalISO(new Date()).slice(0, 10));
+          createRecurringInstanceFromTask(task, nextDate);
+        });
+
         // Now destroy the recurrence on this instance
         body.recurring = "none";
         body.seriesId = null;
@@ -1899,7 +1800,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       if (this.config.login && this.internalToken) {
         headers["x-auth-token"] = this.internalToken;
       }
-      await fetchFn(`http://localhost:${port}/api/tasks/${id}`, {
+      await fetch(`http://localhost:${port}/api/tasks/${id}`, {
         method: "PUT",
         headers,
         body: JSON.stringify(body)
@@ -1917,7 +1818,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
     const self = this;
     const app  = express();
 
-    app.use(bodyParser.json());
+    app.use(express.json());
     app.use(express.static(path.join(__dirname, "public")));
     app.use("/img", express.static(path.join(__dirname, "img")));
     app.use("/MMM-Chores/img", express.static(path.join(__dirname, "img")));
@@ -1961,7 +1862,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
 
       app.get("/api/login", (req, res) => {
         if (!self.config.login) return res.json({ loginRequired: false });
-        
+
         const screenEnabled = !!(self.config.screen || settings.screen);
 
         const token = req.headers["x-auth-token"];
@@ -2227,7 +2128,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       //   1. Duplicate check in createRecurringInstanceFromTask runs atomically
       //   2. No race between PUT handler and ensureRecurringInstancesUpToToday
       //   3. Tasks array mutations are serialized
-      // 
+      //
       // IMPORTANT: Only create instances for FUTURE dates (after today).
       // Today's instance should be created by ensureRecurringInstancesUpToToday() which
       // runs with the lock during broadcastTasks() immediately after this block.
@@ -2236,7 +2137,14 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
         const today = getLocalISO(new Date()).slice(0, 10);
         if (nextDate && nextDate > today) {
           await withRecurringTaskLock(() => {
-            createRecurringInstanceFromTask(task, nextDate);
+            // If the next task was deleted, the series was ended on purpose
+            const seriesId = getSeriesId(task);
+            const nextWasDeleted = tasks.some(t =>
+              t.deleted && t.date === nextDate && getSeriesId(t) === seriesId
+            );
+            if (!nextWasDeleted) {
+              createRecurringInstanceFromTask(task, nextDate);
+            }
           });
         }
       }
@@ -2360,11 +2268,11 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       if (req.user && req.user.permission === "regular") {
         return res.status(403).json({ error: "Forbidden" });
       }
-      
+
       if (typeof newSettings !== "object") {
         return res.status(400).json({ error: "Invalid settings data" });
       }
-      
+
       // Handle manual coin editing
       if (newSettings._updatePersonCoins) {
         const { personId, points } = newSettings._updatePersonCoins;
@@ -2377,7 +2285,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
         }
         return res.status(404).json({ error: "Person not found" });
       }
-      
+
       if (newSettings.pushoverEnabled && (!self.config.pushoverApiKey || !self.config.pushoverUser)) {
         return res.status(400).json({
           error: "Please set pushoverApiKey and pushoverUser in config.js to use Pushover notifications."
@@ -2387,7 +2295,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
         settings.leveling = { ...settings.leveling, ...newSettings.leveling };
         self.config.leveling = { ...self.config.leveling, ...newSettings.leveling };
       }
-      
+
       // Handle system migration
       const rawCoinToggle =
         newSettings.useCoinSystem ??
@@ -2406,7 +2314,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
           self.config.usePointSystem = settings.usePointSystem;
         }
       }
-      
+
       Object.entries(newSettings).forEach(([key, val]) => {
         if (
           key === "leveling" ||
@@ -2533,7 +2441,7 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
 
       const currentUser = (req.user && req.user.username) ? req.user.username : null;
       const currentDate = new Date().toLocaleDateString(langCode, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
-      const systemPrompt = `You are an assistant for the MMM-Chores admin dashboard, Be gentle, uplifting, and encouraging. Use a friendly tone. Respond in ${langCode}. 
+      const systemPrompt = `You are an assistant for the MMM-Chores admin dashboard, Be gentle, uplifting, and encouraging. Use a friendly tone. Respond in ${langCode}.
 Current Date: ${currentDate} (YYYY-MM-DD: ${new Date().toISOString().split('T')[0]}).
 Current User: ${currentUser || "Guest"}.
 Active Reward System: ${useCoins ? "Coins/Points" : "Levels"}. Do not mention levels if the Coin system is active, unless specifically asked.
@@ -2549,8 +2457,8 @@ Task Creation:
 - If the date is not specified, use '${new Date().toISOString().split('T')[0]}' (today).
 - If the task name is simple (e.g., "cleaning"), use it as is.
 - Infer missing details where possible. Only ask for clarification if you cannot determine the task name, person, or date.
-Context: People: ${peopleSummary || "none"}. 
-Upcoming tasks: ${upcomingTasks || "none"}. 
+Context: People: ${peopleSummary || "none"}.
+Upcoming tasks: ${upcomingTasks || "none"}.
 Rewards: ${rewardSummary || "none"}.
 Task Rules (Points): ${taskRulesSummary || "none"}.`;
 
@@ -2578,7 +2486,7 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
       try {
         const client = new OpenAI({ apiKey: self.config.openaiApiKey });
         const messages = [{ role: "system", content: systemPrompt }, ...safeHistory, { role: "user", content: prompt }];
-        
+
         const tools = [
           {
             type: "function",
@@ -2598,7 +2506,7 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
           }
         ];
 
-        let completion = await client.chat.completions.create({
+        const completion = await client.chat.completions.create({
           model: "gpt-4o-mini",
           messages,
           tools,
@@ -2616,7 +2524,7 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
           if (toolCall.function.name === "create_task") {
             const args = JSON.parse(toolCall.function.arguments);
             const person = people.find(p => p.name.toLowerCase() === args.personName.toLowerCase());
-            
+
             if (person) {
               const newTask = {
                 id: Date.now(),
@@ -2631,14 +2539,14 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
               tasks.push(newTask);
               saveData();
               dataChanged = true;
-              
+
               messages.push(choice.message);
               messages.push({
                 role: "tool",
                 tool_call_id: toolCall.id,
                 content: `Task created: ${args.taskName} for ${person.name} on ${args.date}. Points: ${newTask.points || 0}`
               });
-              
+
               const followUp = await client.chat.completions.create({
                 model: "gpt-4o-mini",
                 messages,
@@ -2703,7 +2611,7 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
       if (!name || !pointCost) {
         return res.status(400).json({ error: "Name and point cost are required" });
       }
-      
+
       const newReward = {
         id: Date.now(),
         name,
@@ -2713,7 +2621,7 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
         active: true,
         created: getLocalISO(new Date())
       };
-      
+
       coinStore.rewards.push(newReward);
       saveData();
       self.sendSocketNotification("REWARDS_UPDATE", coinStore.rewards.filter(r => r.active !== false));
@@ -2750,19 +2658,19 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
       const { rewardId, personId } = req.body;
       const reward = coinStore.rewards.find(r => r.id === rewardId && r.active);
       const person = people.find(p => p.id === personId);
-      
+
       if (!reward) return res.status(404).json({ error: "Reward not found" });
       if (!person) return res.status(404).json({ error: "Person not found" });
       if (!settings.useCoinSystem) return res.status(400).json({ error: "Coins system not enabled" });
-      
+
       const personPoints = person.points || 0;
       if (personPoints < reward.pointCost) {
         return res.status(400).json({ error: "Insufficient points" });
       }
-      
+
       // Deduct points
       person.points = personPoints - reward.pointCost;
-      
+
       // Create redemption record
       const redemption = {
         id: Date.now(),
@@ -2775,15 +2683,15 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
         used: false,
         emailSent: false
       };
-      
+
       coinStore.redemptions.push(redemption);
       saveData();
-      
+
       // Send email if template exists
       if (reward.emailTemplate && self.config.emailEnabled) {
         sendRedemptionEmail(person, reward, redemption);
       }
-      
+
       // Notify via Pushover that someone claimed a reward
       const t = getLanguageStrings(settings.language);
       const coinWord = t.pointsLabel || "coins";
@@ -2799,12 +2707,12 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
       self.sendSocketNotification("REDEMPTIONS_UPDATE", coinStore.redemptions);
       res.status(201).json(redemption);
     });
-    
+
     app.put("/api/redemptions/:id/use", requireWrite, (req, res) => {
       const id = parseInt(req.params.id, 10);
       const redemption = coinStore.redemptions.find(r => r.id === id);
       if (!redemption) return res.status(404).json({ error: "Redemption not found" });
-      
+
       redemption.used = true;
       redemption.usedDate = getLocalISO(new Date());
       saveData();
@@ -2817,7 +2725,7 @@ Task Rules (Points): ${taskRulesSummary || "none"}.`;
       const id = parseInt(req.params.id, 10);
       const person = people.find(p => p.id === id);
       if (!person) return res.status(404).json({ error: "Person not found" });
-      
+
       const coins = coinStore.peopleCoins?.[id];
       const numericCoins = Number(coins);
       const fallback = Number(person.points) || 0;
