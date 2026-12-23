@@ -20,7 +20,6 @@ const config = {
         settings: "unlocked",
         showDays: 3,
         showPast: true,
-        hideCompletedFromPreviousDays: false,
         dateFormatting: "yyyy-mm-dd",
         textMirrorSize: "medium",
         useAI: false,

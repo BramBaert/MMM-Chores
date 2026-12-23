@@ -1229,7 +1229,6 @@ module.exports = NodeHelper.create({
         dateFormatting: previousSettings.dateFormatting ?? payload.dateFormatting,
         textMirrorSize: previousSettings.textMirrorSize ?? payload.textMirrorSize,
         showPast: previousSettings.showPast ?? payload.showPast,
-        hideCompletedFromPreviousDays: previousSettings.hideCompletedFromPreviousDays ?? payload.hideCompletedFromPreviousDays ?? false,
         showAnalyticsOnMirror: previousSettings.showAnalyticsOnMirror ?? payload.showAnalyticsOnMirror,
         groupPerUserOnMirror: previousSettings.groupPerUserOnMirror ?? payload.groupPerUserOnMirror ?? false,
         useAI: previousSettings.useAI ?? payload.useAI,

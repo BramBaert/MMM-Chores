@@ -31,7 +31,6 @@ export default defineConfig([
         Chart: "readonly",
         LANGUAGES: "readonly",
         Sortable: "readonly",
-        filterVisibleAdminTasks: "readonly",
         bootstrap: "readonly",
         config: "readonly",
         settings: "writable"
