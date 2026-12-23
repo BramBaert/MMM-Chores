@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
+  getFollowUpDate,
   getNextDate,
   getSeriesId,
   hasRecurringInstance
@@ -67,4 +68,20 @@ test("hasRecurringInstance ignores deleted instances", () => {
   const tasks = [{ id: 11, seriesId: 4, date: "2026-06-12", deleted: true }];
 
   assert.equal(hasRecurringInstance(tasks, { seriesId: 4 }, "2026-06-12"), false);
+});
+
+test("getFollowUpDate returns the next occurrence, never one before today", () => {
+  const task = { id: 1, seriesId: 1, date: "2026-06-12", recurring: "daily" };
+
+  assert.equal(getFollowUpDate([task], task, "2026-06-12"), "2026-06-13");
+  assert.equal(getFollowUpDate([task], task, "2026-06-15"), "2026-06-15");
+});
+
+test("getFollowUpDate returns null when the series has a later occurrence", () => {
+  const task = { id: 1, seriesId: 1, date: "2026-06-12", recurring: "daily" };
+  const later = { id: 2, seriesId: 1, date: "2026-06-15", recurring: "daily" };
+
+  assert.equal(getFollowUpDate([task, later], task, "2026-06-15"), null);
+  assert.equal(getFollowUpDate([task, { ...later, deleted: true }], task, "2026-06-15"), null);
+  assert.equal(getFollowUpDate([task, { ...later, seriesId: 9 }], task, "2026-06-15"), "2026-06-15");
 });
