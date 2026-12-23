@@ -13,7 +13,7 @@ MMM-Chores is a MagicMirror² module for household chore tracking. It consists o
 
 ## Structure
 
-```
+```text
 MagicMirror Core
     ↕ Socket Notifications
 MMM-Chores.js (frontend)
