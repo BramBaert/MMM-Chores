@@ -85,6 +85,7 @@
     "showRedeemedRewards": { "type": "boolean", "default": true },
     "usePointSystem": { "type": "boolean", "default": false },
     "groupPerUserOnMirror": { "type": "boolean", "default": false },
+    "showUnassignedOnMirror": { "type": "boolean", "default": false },
     "leveling": {
       "type": "object",
       "default": {
