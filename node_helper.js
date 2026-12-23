@@ -6,6 +6,7 @@ const fs         = require("fs");
 const https      = require("https");
 const { exec }   = require("child_process");
 const {
+  getFollowUpDate,
   getNextDate,
   getSeriesId,
   hasRecurringInstance
@@ -1255,6 +1256,7 @@ module.exports = NodeHelper.create({
         showPast: previousSettings.showPast ?? payload.showPast,
         showAnalyticsOnMirror: previousSettings.showAnalyticsOnMirror ?? payload.showAnalyticsOnMirror,
         groupPerUserOnMirror: previousSettings.groupPerUserOnMirror ?? payload.groupPerUserOnMirror ?? false,
+        showUnassignedOnMirror: previousSettings.showUnassignedOnMirror ?? payload.showUnassignedOnMirror ?? false,
         useAI: previousSettings.useAI ?? payload.useAI,
         chatbotEnabled: previousSettings.chatbotEnabled ?? payload.chatbotEnabled ?? false,
         chatbotVoice: previousSettings.chatbotVoice ?? payload.chatbotVoice ?? "nova",
@@ -1301,6 +1303,9 @@ module.exports = NodeHelper.create({
     }
     if (notification === "USER_TOGGLE_CHORE") {
       this.handleUserToggle(payload);
+    }
+    if (notification === "USER_ASSIGN_CHORE") {
+      this.handleUserAssign(payload);
     }
     if (notification === "VOICE_COMMAND") {
       this.handleVoiceCommand(payload);
@@ -1698,6 +1703,39 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       this.sendSocketNotification("CHORES_DATA", filtered);
     } catch (e) {
       Log.error("MMM-Chores: failed updating task", e);
+    }
+  },
+
+  async handleUserAssign({ id, personId, isRecurring }) {
+    try {
+      const body = { assignedTo: personId };
+      // For recurring tasks detach only this instance from the series so the
+      // remaining future instances stay unassigned.
+      if (isRecurring) {
+        // Make sure the unassigned series continues. Nothing is created when it already has
+        // a later occurrence, so claiming an overdue task doesn't add another overdue one.
+        const task = tasks.find(t => t.id === id);
+        await withRecurringTaskLock(() => {
+          const nextDate = getFollowUpDate(tasks, task, getLocalISO(new Date()).slice(0, 10));
+          createRecurringInstanceFromTask(task, nextDate);
+        });
+
+        // Now destroy the recurrence on this instance
+        body.recurring = "none";
+        body.seriesId = null;
+      }
+      const port = this.config.adminPort;
+      const headers = { "Content-Type": "application/json" };
+      if (this.config.login && this.internalToken) {
+        headers["x-auth-token"] = this.internalToken;
+      }
+      await fetch(`http://localhost:${port}/api/tasks/${id}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(body)
+      });
+    } catch (e) {
+      Log.error("MMM-Chores: failed assigning task", e);
     }
   },
 
