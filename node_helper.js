@@ -6,6 +6,7 @@ const fs         = require("fs");
 const https      = require("https");
 const { exec }   = require("child_process");
 const {
+  getFollowUpDate,
   getNextDate,
   getSeriesId,
   hasRecurringInstance
@@ -1724,12 +1725,13 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
       // For recurring tasks detach only this instance from the series so the
       // remaining future instances stay unassigned.
       if (isRecurring) {
-        // Let's ensure the next unassigned recurring instance is created.
-        // Any date further than the task date is fine, to ensure recurrence.
-        // If it turns out to already exist createRecurringInstanceFromTask will handle it
+        // Make sure the unassigned series continues. Nothing is created when it already has
+        // a later occurrence, so claiming an overdue task doesn't add another overdue one.
         const task = tasks.find(t => t.id === id);
-        const nextDate = getNextDate(task.date, task.recurring);
-        await withRecurringTaskLock(() => {createRecurringInstanceFromTask(task, nextDate);});
+        await withRecurringTaskLock(() => {
+          const nextDate = getFollowUpDate(tasks, task, getLocalISO(new Date()).slice(0, 10));
+          createRecurringInstanceFromTask(task, nextDate);
+        });
 
         // Now destroy the recurrence on this instance
         body.recurring = "none";
