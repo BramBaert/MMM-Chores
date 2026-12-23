@@ -1666,9 +1666,9 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
    *
    * Flow:
    *   1. Look up task server-side (payload only carries id)
-   *   2. If recurring and seriesId is set, compute next date with getNextDate()
-   *      and call createRecurringInstanceFromTask() inside withRecurringTaskLock()
-   *      (idempotent if the instance already exists)
+   *   2. If recurring and seriesId is set, create the next occurrence inside
+   *      withRecurringTaskLock(), unless the series already has a later one
+   *      (see getFollowUpDate)
    *   3. Call DELETE /api/tasks/:id — sets task.deleted = true and calls
    *      broadcastTasks() internally, which pushes CHORES_DATA to all clients
    *
@@ -1692,15 +1692,14 @@ Return JSON only: {"action": "ACTION_NAME", "params": {...}, "response": "natura
         return;
       }
 
-      // Recurring safety: ensure the next instance exists before deleting this one
-      // so that ensureRecurringInstancesUpToToday() does not halt the series.
+      // Recurring safety: make sure the series continues before deleting this one. Nothing
+      // is created when the series already has a later occurrence, so deleted overdue tasks
+      // don't come back.
       if (task.recurring && task.recurring !== "none" && task.seriesId) {
-        const nextDate = getNextDate(task.date, task.recurring);
-        if (nextDate) {
-          await withRecurringTaskLock(() => {
-            createRecurringInstanceFromTask(task, nextDate);
-          });
-        }
+        await withRecurringTaskLock(() => {
+          const nextDate = getFollowUpDate(tasks, task, getLocalISO(new Date()).slice(0, 10));
+          createRecurringInstanceFromTask(task, nextDate);
+        });
       }
 
       const port = this.config.adminPort;
